@@ -814,6 +814,21 @@ impl TstService {
             .save_snapshot(&self.project_store.join("graph.msgpack"));
     }
 
+    pub fn graph_revision(&mut self) -> Result<String> {
+        for (path, hash) in self.graph.sync_navigation()? {
+            self.invalidate_file(&path, &hash)?;
+        }
+        Ok(self.graph.navigation_revision())
+    }
+
+    pub fn graph_search_page(
+        &mut self,
+        input: crate::graph::SearchPageInput,
+    ) -> Result<crate::graph::SearchPage> {
+        self.graph_revision()?;
+        self.graph.search_page(input)
+    }
+
     pub fn graph_query(&self, query: &str, prefix: Option<&str>, limit: usize) -> Vec<GraphQueryResult> {
         self.graph.query_scoped(query, prefix, limit.clamp(1, 128))
     }

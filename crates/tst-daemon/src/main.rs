@@ -306,7 +306,7 @@ async fn serve_connection(
                         "protocol": PROTOCOL_VERSION,
                         "capabilities": [
                             "memory.observe", "memory.query", "memory.remember", "memory.forget", "context.prepare", "turn.completed", "stm.refresh",
-                            "evidence.record", "graph.query", "graph.search", "graph.locate", "graph.list", "graph.workspace", "graph.trace", "graph.trace_summary",
+                            "evidence.record", "graph.query", "graph.search", "graph.search_page", "graph.revision", "graph.locate", "graph.list", "graph.workspace", "graph.trace", "graph.trace_summary",
                             "edit.resolve_targets", "edit.parse_staged", "graph.refresh_paths",
                             "status", "compact", "flush", "shutdown", "notifications"
                         ]
@@ -373,6 +373,8 @@ fn is_known_method(method: &str) -> bool {
             | "evidence.record"
             | "graph.query"
             | "graph.search"
+            | "graph.search_page"
+            | "graph.revision"
             | "graph.locate"
             | "graph.list"
             | "graph.workspace"
@@ -429,6 +431,16 @@ async fn dispatch(
         "evidence.record" => {
             let input: EvidenceInput = serde_json::from_value(params)?;
             Ok(json!({ "recorded": service.lock().await.record_evidence(input)? }))
+        }
+        "graph.revision" => {
+            let revision = service.lock().await.graph_revision()?;
+            Ok(json!({ "revision": revision, "indexing_complete": true }))
+        }
+        "graph.search_page" => {
+            let input: tst_core::graph::SearchPageInput = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(
+                service.lock().await.graph_search_page(input)?,
+            )?)
         }
         "graph.query" => {
             let query = required_string(&params, "query")?;

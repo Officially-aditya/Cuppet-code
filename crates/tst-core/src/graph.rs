@@ -13,6 +13,9 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REFERENCES_PER_FILE: usize = 2_048;
 const MAX_CACHED_TREES: usize = 64;
 
+mod navigation;
+pub use navigation::{SearchPage, SearchPageInput};
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphNodeKind {
@@ -298,6 +301,7 @@ pub struct CodeGraph {
     top_level_symbols: HashSet<String>,
     seen_in_build: HashSet<String>,
     in_build: bool,
+    navigation: navigation::NavigationIndex,
 }
 
 impl CodeGraph {
@@ -317,6 +321,7 @@ impl CodeGraph {
             top_level_symbols: HashSet::new(),
             seen_in_build: HashSet::new(),
             in_build: false,
+            navigation: navigation::NavigationIndex::default(),
         })
     }
 
@@ -422,7 +427,7 @@ impl CodeGraph {
         self.progress.complete = true;
     }
 
-    pub fn should_index(&self, path: &Path) -> bool {
+    fn should_navigate(&self, path: &Path) -> bool {
         let Ok(source_metadata) = fs::symlink_metadata(path) else {
             return false;
         };
@@ -467,7 +472,10 @@ impl CodeGraph {
             && !metadata.file_type().is_symlink()
             && metadata.is_file()
             && metadata.len() <= MAX_FILE_BYTES
-            && language_for_path(&candidate).is_some()
+    }
+
+    pub fn should_index(&self, path: &Path) -> bool {
+        self.should_navigate(path) && language_for_path(path).is_some()
     }
 
     pub fn index_file(&mut self, path: &Path) -> Result<Option<String>> {
@@ -2279,9 +2287,7 @@ mod tests {
         let evicted = temp.path().join("file1.ts");
         fs::write(&evicted, "export function replacement() {}").unwrap();
         graph.index_file(&evicted).unwrap();
-        assert!(graph
-            .query_scoped("symbol1", Some("file1.ts"), 5)
-            .is_empty());
+        assert!(graph.query_scoped("symbol1", Some("file1.ts"), 5).is_empty());
         assert_eq!(graph.query("replacement", 5).len(), 1);
         assert!(graph.trees.contains_key("file1.ts"));
         assert_eq!(graph.trees.len(), MAX_CACHED_TREES);

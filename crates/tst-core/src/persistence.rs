@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"CUPTST01";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The WAL is folded into a snapshot once it passes this size and is also at
+/// least twice the size of the current snapshot. Without this, every restart
+/// replayed the full history of the store (observed: ~600 MB, ~13 s per store).
+const COMPACT_WAL_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snapshot {
@@ -127,6 +131,12 @@ impl DurableStore {
             Ok(())
         })?;
         store.rebuild_trie();
+        if let Err(error) = store.maybe_compact() {
+            store
+                .recovery
+                .warnings
+                .push(format!("WAL compaction on open failed: {error:#}"));
+        }
         Ok(store)
     }
 
@@ -284,6 +294,9 @@ impl DurableStore {
         if !record.tombstone {
             self.trie.insert(&record.normalized_key, record.id.clone());
         }
+        // The event is already durable; a failed compaction only delays
+        // reclaiming space and is retried on the next write or open.
+        let _ = self.maybe_compact();
         Ok(())
     }
 
@@ -299,11 +312,22 @@ impl DurableStore {
         self.append(&event)?;
         self.apply(event);
         self.rebuild_trie();
+        let _ = self.maybe_compact();
         Ok(true)
     }
 
     pub fn invalidate_path(&mut self, path: &str, current_hash: &str) -> Result<usize> {
         self.sync_wal_if_needed()?;
+        // Most watcher events touch paths no record depends on (build output,
+        // virtualenvs, .git). Applying such an event changes nothing, so it is
+        // not written. This was the source of millions of no-op WAL frames.
+        if !self
+            .records
+            .values()
+            .any(|record| marks_stale(record, path, current_hash))
+        {
+            return Ok(0);
+        }
         let before = self.records.values().filter(|record| record.stale).count();
         let event = WalEvent::StalePath {
             path: path.into(),
@@ -312,7 +336,29 @@ impl DurableStore {
         self.append(&event)?;
         self.apply(event);
         let after = self.records.values().filter(|record| record.stale).count();
+        let _ = self.maybe_compact();
         Ok(after.saturating_sub(before))
+    }
+
+    fn should_compact(&self) -> bool {
+        let wal_bytes = fs::metadata(&self.wal_path).map(|item| item.len()).unwrap_or(0);
+        if wal_bytes < COMPACT_WAL_MIN_BYTES {
+            return false;
+        }
+        let snapshot_bytes = fs::metadata(&self.snapshot_path)
+            .map(|item| item.len())
+            .unwrap_or(0);
+        wal_bytes >= snapshot_bytes.saturating_mul(2)
+    }
+
+    /// Compact when the WAL has outgrown the snapshot. Returns whether a
+    /// compaction ran.
+    pub fn maybe_compact(&mut self) -> Result<bool> {
+        if !self.should_compact() {
+            return Ok(false);
+        }
+        self.compact()?;
+        Ok(true)
     }
 
     pub fn exact(&mut self, key: &str) -> Option<MemoryRecord> {
@@ -563,6 +609,14 @@ fn migrate(snapshot: Snapshot) -> Result<Snapshot> {
     }
 }
 
+fn marks_stale(record: &MemoryRecord, path: &str, current_hash: &str) -> bool {
+    !record.stale
+        && record
+            .file_hashes
+            .get(path)
+            .is_some_and(|stored| stored != current_hash)
+}
+
 fn crc32(payload: &[u8]) -> u32 {
     let mut hasher = Hasher::new();
     hasher.update(payload);
@@ -650,6 +704,98 @@ mod tests {
         let mut store = DurableStore::open(temp.path()).unwrap();
         assert!(store.recovery().truncated_wal_bytes > 0);
         assert_eq!(store.exact("alpha").unwrap().id, "1");
+    }
+
+    fn is_stale(store: &DurableStore, id: &str) -> bool {
+        store.records().find(|record| record.id == id).unwrap().stale
+    }
+
+    #[test]
+    fn invalidating_unreferenced_path_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = DurableStore::open(temp.path()).unwrap();
+        let mut tracked = record("1", "alpha");
+        tracked.file_hashes.insert("src/a.rs".into(), "h1".into());
+        store.upsert(tracked).unwrap();
+        let after_upsert = store.stats().wal_bytes;
+
+        for index in 0..1000 {
+            let path = format!("node_modules/x/{index}.js");
+            assert_eq!(store.invalidate_path(&path, "").unwrap(), 0);
+        }
+        assert_eq!(store.invalidate_path("src/a.rs", "h1").unwrap(), 0);
+        assert_eq!(store.stats().wal_bytes, after_upsert);
+
+        assert_eq!(store.invalidate_path("src/a.rs", "h2").unwrap(), 1);
+        let after_stale = store.stats().wal_bytes;
+        assert!(after_stale > after_upsert);
+        // Already stale: a further change is a no-op and is not written.
+        assert_eq!(store.invalidate_path("src/a.rs", "h3").unwrap(), 0);
+        assert_eq!(store.stats().wal_bytes, after_stale);
+        drop(store);
+
+        let reopened = DurableStore::open(temp.path()).unwrap();
+        assert!(is_stale(&reopened, "1"));
+    }
+
+    #[test]
+    fn oversized_wal_is_compacted_on_open_without_losing_state() {
+        let temp = tempfile::tempdir().unwrap();
+        {
+            let mut store = DurableStore::open(temp.path()).unwrap();
+            let mut tracked = record("1", "alpha");
+            tracked.file_hashes.insert("src/a.rs".into(), "h1".into());
+            store.upsert(tracked).unwrap();
+            store.upsert(record("2", "beta")).unwrap();
+            store.tombstone("2", 5).unwrap();
+            store.invalidate_path("src/a.rs", "h2").unwrap();
+        }
+        // Simulate a WAL written by an older daemon: many no-op frames.
+        let wal_path = temp.path().join("events.wal");
+        let payload = rmp_serde::to_vec_named(&WalEvent::StalePath {
+            path: "node_modules/padding/file.js".into(),
+            current_hash: "0".repeat(64),
+        })
+        .unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&crc32(&payload).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        let copies = (COMPACT_WAL_MIN_BYTES as usize / frame.len()) + 10;
+        let mut padding = Vec::with_capacity(copies * frame.len());
+        for _ in 0..copies {
+            padding.extend_from_slice(&frame);
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap()
+            .write_all(&padding)
+            .unwrap();
+        assert!(fs::metadata(&wal_path).unwrap().len() >= COMPACT_WAL_MIN_BYTES);
+
+        let mut reopened = DurableStore::open(temp.path()).unwrap();
+        assert_eq!(reopened.stats().wal_bytes, 0);
+        assert!(temp.path().join("snapshot.msgpack").exists());
+        assert!(is_stale(&reopened, "1"));
+        assert!(reopened.records().all(|record| record.id != "2"));
+        drop(reopened);
+
+        let again = DurableStore::open(temp.path()).unwrap();
+        assert!(is_stale(&again, "1"));
+        assert_eq!(again.stats().wal_bytes, 0);
+    }
+
+    #[test]
+    fn small_wal_is_not_compacted() {
+        let temp = tempfile::tempdir().unwrap();
+        {
+            let mut store = DurableStore::open(temp.path()).unwrap();
+            store.upsert(record("1", "alpha")).unwrap();
+        }
+        let reopened = DurableStore::open(temp.path()).unwrap();
+        assert!(reopened.stats().wal_bytes > 0);
+        assert!(!temp.path().join("snapshot.msgpack").exists());
     }
 
     #[test]
